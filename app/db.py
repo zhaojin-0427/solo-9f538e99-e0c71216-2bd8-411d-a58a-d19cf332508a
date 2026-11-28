@@ -1,4 +1,5 @@
 """SQLite 连接与初始化。"""
+import os
 import sqlite3
 from pathlib import Path
 
@@ -27,8 +28,8 @@ def close_db(_exc=None) -> None:
 
 
 def init_db(db_path: str) -> sqlite3.Connection:
-    """建库并写入唯一时钟行。"""
-    conn = sqlite3.connect(db_path)
+    """建库并写入唯一时钟行。可重复执行（多进程启动时会等待写锁）。"""
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
@@ -38,6 +39,15 @@ def init_db(db_path: str) -> sqlite3.Connection:
     )
     conn.commit()
     return conn
+
+
+def ensure_schema(db_path: str) -> None:
+    """确保库文件与表结构存在后关闭连接（供启动时调用，可重复执行）。"""
+    parent = os.path.dirname(db_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = init_db(db_path)
+    conn.close()
 
 
 def init_app(app: Flask) -> None:

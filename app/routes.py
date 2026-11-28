@@ -122,3 +122,49 @@ def correct(session_id):
     except (services.ServiceError, ValueError) as exc:
         flash(str(exc), "err")
     return redirect(url_for("main.index", session=session_id))
+
+
+# ---------------------------------------------------------------- 盘点改位
+
+@bp.route("/inventory/open", methods=["POST"])
+def inventory_open():
+    try:
+        case_ids = [
+            int(raw) for raw in request.form.getlist("case_ids")
+            if raw.strip().isdigit()
+        ]
+        services.open_inventory(get_db(), case_ids)
+        flash("盘点单已开：请逐柜提交实见展品编号（空柜也要确认）", "ok")
+    except services.ServiceError as exc:
+        flash(str(exc), "err")
+    return redirect(url_for("main.index"))
+
+
+@bp.route("/inventory/cases/<int:case_id>", methods=["POST"])
+def inventory_mark(case_id):
+    try:
+        raw = request.form.get("exhibit_ids", "").replace("，", ",")
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        try:
+            ids = [int(p) for p in parts]
+        except ValueError:
+            raise services.ServiceError("实见展品编号必须是整数编号，用逗号分隔")
+        services.mark_inventory_case(get_db(), case_id, ids)
+        flash("该柜清点已提交" + ("（空柜）" if not ids else ""), "ok")
+    except services.ServiceError as exc:
+        flash(str(exc), "err")
+    return redirect(url_for("main.index"))
+
+
+@bp.route("/inventory/confirm", methods=["POST"])
+def inventory_confirm():
+    try:
+        result = services.confirm_inventory(get_db())
+        flash(
+            f"盘点已确认：对上 {result['matched_count']} 件，改位 "
+            f"{result['relocated_count']} 件，待核 {result['pending_count']} 件",
+            "ok",
+        )
+    except services.ServiceError as exc:
+        flash(str(exc), "err")
+    return redirect(url_for("main.index"))

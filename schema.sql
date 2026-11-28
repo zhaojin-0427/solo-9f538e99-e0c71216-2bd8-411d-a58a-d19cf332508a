@@ -64,6 +64,63 @@ CREATE TABLE IF NOT EXISTS usage_record (
     at_min             INTEGER NOT NULL
 );
 
+-- ---------------------------------------------------------------- 盘点改位
+-- 盘点单：一个时刻最多一张进行中（status = open）
+CREATE TABLE IF NOT EXISTS inventory_round (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    opened_at_min    INTEGER NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'open',  -- open / confirmed / abandoned
+    confirmed_at_min INTEGER,
+    matched_count    INTEGER NOT NULL DEFAULT 0,
+    relocated_count  INTEGER NOT NULL DEFAULT 0,
+    pending_count    INTEGER NOT NULL DEFAULT 0
+);
+
+-- 本轮纳入盘点的展柜及该柜清点状态。
+-- observed_move_seq：提交清点时的移柜流水最大 id；此后该柜有展品进出即失效。
+CREATE TABLE IF NOT EXISTS inventory_case (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    round_id          INTEGER NOT NULL REFERENCES inventory_round(id),
+    case_id           INTEGER NOT NULL REFERENCES display_case(id),
+    observed          INTEGER NOT NULL DEFAULT 0,
+    observed_at_min   INTEGER,
+    observed_move_seq INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(round_id, case_id)
+);
+
+-- 逐柜提交的实见展品（空柜也以 observed=1 表示已确认，不产生本表行）
+CREATE TABLE IF NOT EXISTS inventory_obs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    round_id   INTEGER NOT NULL REFERENCES inventory_round(id),
+    case_id    INTEGER NOT NULL REFERENCES display_case(id),
+    exhibit_id INTEGER NOT NULL REFERENCES exhibit(id),
+    UNIQUE(round_id, case_id, exhibit_id)
+);
+
+-- 确认结果：已改位的展品
+CREATE TABLE IF NOT EXISTS inventory_relocation (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    round_id     INTEGER NOT NULL REFERENCES inventory_round(id),
+    exhibit_id   INTEGER NOT NULL REFERENCES exhibit(id),
+    from_case_id INTEGER REFERENCES display_case(id),
+    to_case_id   INTEGER NOT NULL REFERENCES display_case(id),
+    at_min       INTEGER NOT NULL
+);
+
+-- 确认结果：待核展品（保留原柜位）
+CREATE TABLE IF NOT EXISTS inventory_pending (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    round_id     INTEGER NOT NULL REFERENCES inventory_round(id),
+    exhibit_id   INTEGER NOT NULL REFERENCES exhibit(id),
+    reason       TEXT NOT NULL,   -- unseen / multi_case / origin_outside
+    kept_case_id INTEGER REFERENCES display_case(id),
+    detail       TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_session_case ON light_session(case_id, auto_ended);
 CREATE INDEX IF NOT EXISTS idx_move_exhibit ON movement(exhibit_id, at_min);
+CREATE INDEX IF NOT EXISTS idx_move_exhibit_id ON movement(exhibit_id, id);
 CREATE INDEX IF NOT EXISTS idx_usage_exhibit ON usage_record(exhibit_id);
+CREATE INDEX IF NOT EXISTS idx_inv_case_round ON inventory_case(round_id, case_id);
+CREATE INDEX IF NOT EXISTS idx_inv_obs_round ON inventory_obs(round_id, exhibit_id);
+CREATE INDEX IF NOT EXISTS idx_inv_round_status ON inventory_round(status);

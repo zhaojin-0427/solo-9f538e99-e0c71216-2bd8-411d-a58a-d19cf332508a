@@ -308,6 +308,12 @@ def turn_on(conn: sqlite3.Connection, case_id: int, lux: int) -> None:
     _get_case(conn, case_id)
     if lux is None or lux <= 0:
         raise ServiceError("照度必须是正整数（勒克斯）")
+    rnd = _open_inventory_round(conn)
+    if rnd is not None and conn.execute(
+        "SELECT 1 FROM inventory_case WHERE round_id = ? AND case_id = ?",
+        (rnd["id"], case_id),
+    ).fetchone() is not None:
+        raise ServiceError("该展柜在本轮盘点中，盘点中的柜暂不能开灯")
     if _active_session(conn, case_id) is not None:
         raise ServiceError("该展柜已在亮灯中")
     t = now(conn)
@@ -491,6 +497,452 @@ def correct_session(conn: sqlite3.Connection, session_id: int,
     conn.commit()
 
 
+# ------------------------------------------------------------------ 盘点改位
+#
+# 规则要点：
+# 1. 一个时刻只有一张进行中盘点单，一次只办一轮；
+# 2. 盘点开始后，某柜只要有移柜流水（含同一分钟移出又移回），该柜此前提交的
+#    清点即失效，必须对该柜重新清点；
+# 3. 确认时只要有任何柜未清点或清点已失效，整批拒绝并列出仍需清点的柜，
+#    不写入任何改位；
+# 4. 确认只读本轮各柜的清点状态，以及与差异有关的展品记录；正常对上的展品
+#    不逐件重读明细；
+# 5. 展品仅在一柜见到、且系统记在本轮另一柜：按确认时的演练时刻改记柜位，
+#    并追加移柜流水，历史灯账不动；
+# 6. 全轮未见、在多柜见到、或原柜不在本轮的展品列为待核，保留原柜位。
+
+def _open_inventory_round(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM inventory_round WHERE status = 'open' "
+        "ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+
+
+def _begin_immediate(conn: sqlite3.Connection) -> None:
+    """盘点写操作取写锁：失效判定与写入按同一生效顺序串行，避免并发交错。
+
+    旧清点失效的判定依据是开单/提交清点时记下的移柜流水序号；移柜本身也写
+    movement，因此“确认”与“移柜”按事务实际提交顺序生效。
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
+def _end_without_writing(conn: sqlite3.Connection) -> None:
+    """盘点写操作未落地时回滚并结束事务，避免连接停留在半开事务里。"""
+    if conn.in_transaction:
+        conn.rollback()
+
+
+def _movement_seq(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM movement").fetchone()[0])
+
+
+# 某柜自 seq 之后是否有展品进出：
+# - 移入该柜：movement.case_id = 该柜；
+# - 移出该柜：该展品上一条移柜流水的目标柜就是该柜。
+# 同一分钟先移出再移回会留下两条流水，任一条即足以判定失效。
+_CASE_MOVED_SQL = """
+SELECT 1 FROM movement m
+ WHERE m.id > :seq
+   AND (
+        m.case_id = :case_id
+        OR (SELECT m2.case_id FROM movement m2
+             WHERE m2.exhibit_id = m.exhibit_id AND m2.id < m.id
+             ORDER BY m2.id DESC LIMIT 1) = :case_id
+   )
+ LIMIT 1
+"""
+
+
+def _case_count_invalidated(conn: sqlite3.Connection, case_id: int,
+                            observed_move_seq: int) -> bool:
+    return conn.execute(
+        _CASE_MOVED_SQL, {"case_id": case_id, "seq": observed_move_seq}
+    ).fetchone() is not None
+
+
+def _inventory_case_observations(conn: sqlite3.Connection, round_id: int) -> dict[int, list[str]]:
+    """本轮各柜实见展品名（供页面展示；确认时不走这里）。"""
+    rows = conn.execute(
+        """
+        SELECT io.case_id, e.name
+          FROM inventory_obs io
+          JOIN exhibit e ON e.id = io.exhibit_id
+         WHERE io.round_id = ?
+         ORDER BY e.name
+        """,
+        (round_id,),
+    ).fetchall()
+    result: dict[int, list[str]] = {}
+    for r in rows:
+        result.setdefault(int(r["case_id"]), []).append(r["name"])
+    return result
+
+
+def _inventory_results(conn: sqlite3.Connection, round_id: int) -> tuple[list, list]:
+    relocations = conn.execute(
+        """
+        SELECT r.*, e.name AS exhibit_name,
+               c1.name AS from_name, c2.name AS to_name
+          FROM inventory_relocation r
+          JOIN exhibit e ON e.id = r.exhibit_id
+          LEFT JOIN display_case c1 ON c1.id = r.from_case_id
+          JOIN display_case c2 ON c2.id = r.to_case_id
+         WHERE r.round_id = ?
+         ORDER BY r.id
+        """,
+        (round_id,),
+    ).fetchall()
+    pending = conn.execute(
+        """
+        SELECT p.*, e.name AS exhibit_name, c.name AS kept_case_name
+          FROM inventory_pending p
+          JOIN exhibit e ON e.id = p.exhibit_id
+          LEFT JOIN display_case c ON c.id = p.kept_case_id
+         WHERE p.round_id = ?
+         ORDER BY p.id
+        """,
+        (round_id,),
+    ).fetchall()
+    return relocations, pending
+
+
+def inventory_state(conn: sqlite3.Connection) -> dict | None:
+    """进行中盘点单的快照；没有则返回 None。"""
+    rnd = _open_inventory_round(conn)
+    if rnd is None:
+        return None
+    round_id = int(rnd["id"])
+    observations = _inventory_case_observations(conn, round_id)
+    rows = conn.execute(
+        """
+        SELECT ic.*, c.name AS case_name,
+               (SELECT COUNT(*) FROM inventory_obs io
+                 WHERE io.round_id = ic.round_id AND io.case_id = ic.case_id)
+               AS observed_count
+          FROM inventory_case ic
+          JOIN display_case c ON c.id = ic.case_id
+         WHERE ic.round_id = ?
+         ORDER BY ic.id
+        """,
+        (round_id,),
+    ).fetchall()
+    case_entries = []
+    pending_case_names = []
+    for ic in rows:
+        invalidated = _case_count_invalidated(
+            conn, int(ic["case_id"]), int(ic["observed_move_seq"])
+        )
+        needs_count = invalidated or not ic["observed"]
+        case_entries.append({
+            "inv_case": ic,
+            "invalidated": invalidated,
+            "needs_count": needs_count,
+            "observed_names": observations.get(int(ic["case_id"]), []),
+            "observed_count": int(ic["observed_count"]),
+        })
+        if needs_count:
+            pending_case_names.append(ic["case_name"])
+    return {
+        "round": rnd,
+        "cases": case_entries,
+        "pending_case_names": pending_case_names,
+        "case_ids": [int(ic["case_id"]) for ic in rows],
+    }
+
+
+def latest_inventory(conn: sqlite3.Connection) -> dict | None:
+    """最近一次已确认盘点单的结果（供页面回看）。"""
+    rnd = conn.execute(
+        "SELECT * FROM inventory_round WHERE status = 'confirmed' "
+        "ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if rnd is None:
+        return None
+    relocations, pending = _inventory_results(conn, int(rnd["id"]))
+    return {"round": rnd, "relocations": relocations, "pending": pending}
+
+
+def open_inventory(conn: sqlite3.Connection, case_ids: list[int]) -> int:
+    """开一张盘点单：只纳入未亮灯的柜；一次只办一轮。"""
+    _begin_immediate(conn)
+    try:
+        return _open_inventory(conn, case_ids)
+    except Exception:
+        _end_without_writing(conn)
+        raise
+
+
+def _open_inventory(conn: sqlite3.Connection, case_ids: list[int]) -> int:
+    if _open_inventory_round(conn) is not None:
+        raise ServiceError("已有进行中的盘点单，请先确认该轮")
+    if not case_ids:
+        raise ServiceError("请至少选择一个展柜")
+    unique_ids: list[int] = []
+    for cid in case_ids:
+        if cid not in unique_ids:
+            unique_ids.append(cid)
+    for cid in unique_ids:
+        case = _get_case(conn, cid)
+        if _active_session(conn, cid) is not None:
+            raise ServiceError(
+                f"展柜 {case['name']} 正在亮灯；盘点中的柜暂不能开灯，请先熄灯再开单"
+            )
+    t = now(conn)
+    cur = conn.execute(
+        "INSERT INTO inventory_round(opened_at_min, status) VALUES (?, 'open')",
+        (t,),
+    )
+    round_id = int(cur.lastrowid)
+    seq = _movement_seq(conn)
+    conn.executemany(
+        "INSERT INTO inventory_case(round_id, case_id, observed_move_seq) "
+        "VALUES (?, ?, ?)",
+        [(round_id, cid, seq) for cid in unique_ids],
+    )
+    conn.commit()
+    return round_id
+
+
+def mark_inventory_case(conn: sqlite3.Connection, case_id: int,
+                        exhibit_ids: list[int]) -> None:
+    """逐柜提交实见展品编号；空列表表示确认空柜。重复提交以最后一次为准。"""
+    _begin_immediate(conn)
+    try:
+        _mark_inventory_case(conn, case_id, exhibit_ids)
+    except Exception:
+        _end_without_writing(conn)
+        raise
+
+
+def _mark_inventory_case(conn: sqlite3.Connection, case_id: int,
+                         exhibit_ids: list[int]) -> None:
+    rnd = _open_inventory_round(conn)
+    if rnd is None:
+        raise ServiceError("当前没有进行中的盘点单")
+    inv_case = conn.execute(
+        "SELECT * FROM inventory_case WHERE round_id = ? AND case_id = ?",
+        (rnd["id"], case_id),
+    ).fetchone()
+    if inv_case is None:
+        raise ServiceError("该展柜不在本轮盘点范围内")
+    case = _get_case(conn, case_id)
+    if _active_session(conn, case_id) is not None:
+        raise ServiceError(f"展柜 {case['name']} 正在亮灯，暂不能提交清点")
+    unique_ids: list[int] = []
+    for eid in exhibit_ids:
+        if eid not in unique_ids:
+            unique_ids.append(eid)
+    for eid in unique_ids:
+        _get_exhibit(conn, eid)
+    t = now(conn)
+    conn.execute(
+        "DELETE FROM inventory_obs WHERE round_id = ? AND case_id = ?",
+        (rnd["id"], case_id),
+    )
+    if unique_ids:
+        conn.executemany(
+            "INSERT INTO inventory_obs(round_id, case_id, exhibit_id) VALUES (?, ?, ?)",
+            [(rnd["id"], case_id, eid) for eid in unique_ids],
+        )
+    conn.execute(
+        "UPDATE inventory_case SET observed = 1, observed_at_min = ?, "
+        "observed_move_seq = ? WHERE id = ?",
+        (t, _movement_seq(conn), inv_case["id"]),
+    )
+    conn.commit()
+
+
+def confirm_inventory(conn: sqlite3.Connection) -> dict:
+    """确认改位：有柜未清点/清点失效则整批拒绝；否则只按差异改位并记流水。"""
+    _begin_immediate(conn)
+    try:
+        return _confirm_inventory(conn)
+    except Exception:
+        _end_without_writing(conn)
+        raise
+
+
+def _confirm_inventory(conn: sqlite3.Connection) -> dict:
+    rnd = _open_inventory_round(conn)
+    if rnd is None:
+        raise ServiceError("当前没有进行中的盘点单")
+    round_id = int(rnd["id"])
+    inv_cases = conn.execute(
+        """
+        SELECT ic.*, c.name AS case_name
+          FROM inventory_case ic
+          JOIN display_case c ON c.id = ic.case_id
+         WHERE ic.round_id = ?
+         ORDER BY ic.id
+        """,
+        (round_id,),
+    ).fetchall()
+    needs_count = [
+        ic["case_name"] for ic in inv_cases
+        if not ic["observed"]
+        or _case_count_invalidated(conn, int(ic["case_id"]),
+                                   int(ic["observed_move_seq"]))
+    ]
+    if needs_count:
+        # 整批拒绝：此时尚未写入任何改位记录
+        raise ServiceError(
+            "以下展柜还需清点：" + "、".join(needs_count)
+            + "；本次改位全部未执行"
+        )
+    case_ids = [int(ic["case_id"]) for ic in inv_cases]
+
+    # ---- 差异核定（只读本轮清点状态与差异展品，正常对上的不取明细） ----
+    multi_ids = [
+        int(r["exhibit_id"]) for r in conn.execute(
+            """
+            SELECT exhibit_id FROM inventory_obs
+             WHERE round_id = ?
+             GROUP BY exhibit_id
+            HAVING COUNT(DISTINCT case_id) > 1
+            """,
+            (round_id,),
+        ).fetchall()
+    ]
+    multi_placeholders = ",".join("?" * len(multi_ids)) if multi_ids else "NULL"
+    multi_rows = conn.execute(
+        f"""
+        SELECT io.exhibit_id, io.case_id, e.name AS exhibit_name,
+               c.name AS case_name
+          FROM inventory_obs io
+          JOIN exhibit e ON e.id = io.exhibit_id
+          JOIN display_case c ON c.id = io.case_id
+         WHERE io.round_id = ? AND io.exhibit_id IN ({multi_placeholders})
+         ORDER BY io.exhibit_id, io.case_id
+        """,
+        [round_id, *multi_ids],
+    ).fetchall() if multi_ids else []
+
+    # 只在一柜见到、但系统柜位不同的展品：确属差异才读取。
+    # 先在参数化查询里取出差异候选，再以 NULL 占位符处理“无多柜展品”的情况。
+    mismatch_rows = conn.execute(
+        """
+        SELECT io.exhibit_id, io.case_id AS seen_case_id,
+               e.name AS exhibit_name, e.case_id AS system_case_id,
+               c1.name AS seen_case_name, c2.name AS system_case_name
+          FROM inventory_obs io
+          JOIN exhibit e ON e.id = io.exhibit_id
+          JOIN display_case c1 ON c1.id = io.case_id
+          LEFT JOIN display_case c2 ON c2.id = e.case_id
+         WHERE io.round_id = ?
+           AND e.case_id IS NOT io.case_id
+         ORDER BY io.exhibit_id
+        """,
+        (round_id,),
+    ).fetchall()
+    mismatch_rows = [
+        r for r in mismatch_rows if int(r["exhibit_id"]) not in set(multi_ids)
+    ]
+    # 本轮柜中系统记有、但全轮未见：待核（保留原柜位）
+    unseen_rows = conn.execute(
+        """
+        SELECT e.id AS exhibit_id, e.name AS exhibit_name,
+               e.case_id AS system_case_id, c.name AS system_case_name
+          FROM exhibit e
+          LEFT JOIN display_case c ON c.id = e.case_id
+         WHERE e.case_id IN ({})
+           AND NOT EXISTS (
+               SELECT 1 FROM inventory_obs io
+                WHERE io.round_id = ? AND io.exhibit_id = e.id
+           )
+         ORDER BY e.id
+        """.format(",".join("?" * len(case_ids))),
+        [*case_ids, round_id],
+    ).fetchall()
+    total_seen = int(conn.execute(
+        "SELECT COUNT(DISTINCT exhibit_id) FROM inventory_obs WHERE round_id = ?",
+        (round_id,),
+    ).fetchone()[0])
+    # 对上 = 全轮只在系统原柜见到（既非多柜见到，也非差异）
+    matched_count = total_seen - len(multi_ids) - len(mismatch_rows)
+
+    t = now(conn)
+    relocated = []
+    pending = []
+    # 待核：多柜见到
+    multi_found: dict[int, list[str]] = {}
+    for r in multi_rows:
+        multi_found.setdefault(int(r["exhibit_id"]), []).append(r["case_name"])
+    for eid, names in multi_found.items():
+        system_case = conn.execute(
+            "SELECT case_id FROM exhibit WHERE id = ?", (eid,)
+        ).fetchone()[0]
+        pending.append({
+            "exhibit_id": eid,
+            "reason": "multi_case",
+            "kept_case_id": system_case,
+            "detail": "在 " + "、".join(names) + " 均见到",
+        })
+    # 差异：仅一柜见到
+    for r in mismatch_rows:
+        system_case_id = r["system_case_id"]
+        if system_case_id is not None and int(system_case_id) in case_ids:
+            relocated.append({
+                "exhibit_id": int(r["exhibit_id"]),
+                "from_case_id": int(system_case_id),
+                "to_case_id": int(r["seen_case_id"]),
+            })
+        else:
+            pending.append({
+                "exhibit_id": int(r["exhibit_id"]),
+                "reason": "origin_outside",
+                "kept_case_id": system_case_id,
+                "detail": "实见于 " + r["seen_case_name"]
+                          + "，原柜为 " + (r["system_case_name"] or "柜外"),
+            })
+    # 待核：全轮未见（仅限系统记在本轮柜的展品）
+    for r in unseen_rows:
+        pending.append({
+            "exhibit_id": int(r["exhibit_id"]),
+            "reason": "unseen",
+            "kept_case_id": r["system_case_id"],
+            "detail": "全轮未见，原柜为 " + (r["system_case_name"] or "柜外"),
+        })
+
+    if relocated:
+        # 按确认时的演练时刻改记柜位并写入移柜流水；历史灯账不动
+        conn.executemany(
+            "UPDATE exhibit SET case_id = ? WHERE id = ?",
+            [(r["to_case_id"], r["exhibit_id"]) for r in relocated],
+        )
+        conn.executemany(
+            "INSERT INTO movement(exhibit_id, case_id, at_min) VALUES (?, ?, ?)",
+            [(r["exhibit_id"], r["to_case_id"], t) for r in relocated],
+        )
+        conn.executemany(
+            "INSERT INTO inventory_relocation"
+            "(round_id, exhibit_id, from_case_id, to_case_id, at_min) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [(round_id, r["exhibit_id"], r["from_case_id"],
+              r["to_case_id"], t) for r in relocated],
+        )
+    if pending:
+        conn.executemany(
+            "INSERT INTO inventory_pending"
+            "(round_id, exhibit_id, reason, kept_case_id, detail) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [(round_id, p["exhibit_id"], p["reason"],
+              p["kept_case_id"], p["detail"]) for p in pending],
+        )
+    conn.execute(
+        "UPDATE inventory_round SET status = 'confirmed', confirmed_at_min = ?, "
+        "matched_count = ?, relocated_count = ?, pending_count = ? WHERE id = ?",
+        (t, matched_count, len(relocated), len(pending), round_id),
+    )
+    conn.commit()
+    return {
+        "matched_count": matched_count,
+        "relocated_count": len(relocated),
+        "pending_count": len(pending),
+    }
+
+
 # ----------------------------------------------------------------- 看板数据
 
 def dashboard(conn: sqlite3.Connection) -> dict:
@@ -526,7 +978,14 @@ def dashboard(conn: sqlite3.Connection) -> dict:
          LIMIT 20
         """
     ).fetchall()
-    return {"now": t, "cases": cases, "exhibits": exhibits, "sessions": sessions}
+    return {
+        "now": t,
+        "cases": cases,
+        "exhibits": exhibits,
+        "sessions": sessions,
+        "inventory": inventory_state(conn),
+        "last_inventory": latest_inventory(conn),
+    }
 
 
 def session_usages(conn: sqlite3.Connection, session_id: int) -> list[sqlite3.Row]:

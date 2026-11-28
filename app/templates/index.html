@@ -56,10 +56,111 @@
   {% endwith %}
 
   <section>
+    <h2>盘点改位（一次只办一轮）</h2>
+    {% if inventory %}
+      {% set r = inventory.round %}
+      <p class="muted">
+        本轮盘点单 #{{ r.id }} 开始于第 {{ r.opened_at_min }} 分钟。
+        逐柜提交实见展品编号（空柜也要确认）；盘点中的柜暂不能开灯。
+      </p>
+      {% if inventory.pending_case_names %}
+        <p class="reason">还需清点的展柜：{{ inventory.pending_case_names | join('、') }}</p>
+      {% else %}
+        <p class="muted">所有纳入柜均已清点且清点有效，可以确认改位。</p>
+      {% endif %}
+      <p class="muted">
+        展品编号可查下方“展品余量”表；同一柜重复提交以最后一次为准，留空提交表示空柜。
+      </p>
+      <table>
+        <thead><tr><th>展柜</th><th>清点状态</th><th>实见展品</th><th>逐柜清点</th></tr></thead>
+        <tbody>
+        {% for entry in inventory.cases %}
+          {% set ic = entry.inv_case %}
+          <tr>
+            <td>{{ ic.case_name }}</td>
+            <td>
+              {% if entry.needs_count %}
+                <span class="neg">{{ '清点已失效，需重盘' if entry.invalidated else '未清点' }}</span>
+              {% else %}
+                <span class="lit">清点有效</span>
+                <span class="muted">第 {{ ic.observed_at_min }} 分钟提交</span>
+              {% endif %}
+            </td>
+            <td>
+              {% if ic.observed_count %}
+                {{ entry.observed_names | join('、') }}
+              {% elif ic.observed %}
+                <span class="muted">空柜（已确认）</span>
+              {% else %}
+                <span class="muted">—</span>
+              {% endif %}
+            </td>
+            <td>
+              <form method="post" action="{{ url_for('main.inventory_mark', case_id=ic.case_id) }}">
+                <input type="text" name="exhibit_ids" placeholder="实见展品编号，逗号分隔；留空=空柜" style="width:260px">
+                <button type="submit">提交本柜清点</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      <form method="post" action="{{ url_for('main.inventory_confirm') }}" style="margin-top:12px">
+        <button type="submit">确认改位（有未清点/失效柜则整批拒绝）</button>
+      </form>
+      <p class="muted">
+        从开单起，任一纳入柜只要有展品进出（同一分钟移出又移回也算），该柜旧清点即失效。
+        确认按实际生效顺序核定；仅在一柜见到且系统记在本轮另一柜的展品，按确认时的演练时刻改记柜位并写入移柜流水。
+        全轮未见、多柜见到或原柜不在本轮的展品列为待核，保留原柜位。
+      </p>
+    {% else %}
+      <p class="muted">当前没有进行中的盘点单。选择一组未亮灯的柜开单（盘点中的柜暂不能开灯）：</p>
+      <form method="post" action="{{ url_for('main.inventory_open') }}">
+        {% for c in cases if not c.session_id %}
+          <label><input type="checkbox" name="case_ids" value="{{ c.id }}"> {{ c.name }}</label>
+        {% else %}
+          <span class="muted">没有可盘点的未亮灯展柜。</span>
+        {% endfor %}
+        <button type="submit">开盘点单</button>
+      </form>
+      {% if last_inventory %}
+        <p class="muted">最近一次确认：盘点单 #{{ last_inventory.round.id }}（第 {{ last_inventory.round.confirmed_at_min }} 分钟确认；
+          对上 {{ last_inventory.round.matched_count }} 件，改位 {{ last_inventory.round.relocated_count }} 件，
+          待核 {{ last_inventory.round.pending_count }} 件）</p>
+        {% if last_inventory.relocations %}
+          <table>
+            <thead><tr><th>展品</th><th>系统原柜</th><th>实见柜（已改记）</th><th>生效时刻</th></tr></thead>
+            <tbody>
+            {% for x in last_inventory.relocations %}
+              <tr><td>{{ x.exhibit_name }}</td><td>{{ x.from_name }}</td><td>{{ x.to_name }}</td>
+                  <td>第 {{ x.at_min }} 分钟</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        {% endif %}
+        {% if last_inventory.pending %}
+          <p class="reason">待核（保留原柜位）：</p>
+          <table>
+            <thead><tr><th>展品</th><th>原因</th><th>保留柜位</th><th>说明</th></tr></thead>
+            <tbody>
+            {% for x in last_inventory.pending %}
+              <tr><td>{{ x.exhibit_name }}</td>
+                  <td>{{ {'unseen':'全轮未见','multi_case':'多柜见到','origin_outside':'原柜不在本轮'}[x.reason] }}</td>
+                  <td>{{ x.kept_case_name or '（柜外）' }}</td><td>{{ x.detail }}</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        {% endif %}
+      {% endif %}
+    {% endif %}
+  </section>
+
+  <section>
     <h2>展柜与灯况</h2>
     <table>
       <thead><tr><th>ID</th><th>展柜</th><th>在柜展品</th><th>灯况</th><th>操作</th></tr></thead>
       <tbody>
+      {% set inv_case_ids = inventory.case_ids if inventory else [] %}
       {% for c in cases %}
         <tr>
           <td>{{ c.id }}</td>
@@ -88,6 +189,8 @@
               <form method="post" action="{{ url_for('main.turn_off', case_id=c.id) }}">
                 <button class="warn" type="submit">手动关灯</button>
               </form>
+            {% elif c.id in inv_case_ids %}
+              <span class="muted">盘点中，暂不能开灯</span>
             {% else %}
               <form method="post" action="{{ url_for('main.turn_on', case_id=c.id) }}">
                 <input type="number" name="lux" min="1" placeholder="照度 lx" required style="width:90px">
