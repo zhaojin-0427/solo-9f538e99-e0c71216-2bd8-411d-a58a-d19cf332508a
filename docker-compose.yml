@@ -1,0 +1,15 @@
+services:
+  gallery-lights:
+    build: .
+    image: gallery-lights:latest
+    ports:
+      - "8000:8000"
+    volumes:
+      - gallery-data:/data
+    environment:
+      DATABASE_PATH: /data/gallery.db
+      SECRET_KEY: change-me-in-production
+    restart: unless-stopped
+
+volumes:
+  gallery-data:

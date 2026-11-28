@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>展灯管理</title>
+  <style>
+    :root { --line:#d9d9d9; --bg:#f6f5f1; --ink:#222; --red:#b3261e; --green:#1e6f43; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: "Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;
+           background:var(--bg); color:var(--ink); line-height:1.5; }
+    header { background:#243447; color:#fff; padding:14px 24px; display:flex;
+             align-items:baseline; gap:18px; flex-wrap:wrap; }
+    header h1 { font-size:20px; margin:0; }
+    main { max-width:1100px; margin:20px auto; padding:0 16px; display:grid; gap:18px; }
+    section { background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px 18px; }
+    h2 { font-size:16px; margin:0 0 12px; }
+    table { width:100%; border-collapse:collapse; font-size:14px; }
+    th, td { text-align:left; padding:7px 8px; border-bottom:1px solid #eee; vertical-align:top; }
+    th { color:#555; font-weight:600; background:#fafafa; }
+    form { display:inline-flex; gap:6px; align-items:center; flex-wrap:wrap; }
+    input, select { padding:5px 8px; border:1px solid #bbb; border-radius:5px; font-size:13px; }
+    button { padding:5px 12px; border:0; border-radius:5px; background:#243447; color:#fff;
+             cursor:pointer; font-size:13px; }
+    button.warn { background:#8a4b1d; }
+    .flash { padding:9px 14px; border-radius:6px; margin-bottom:10px; font-size:14px; }
+    .flash.ok { background:#e6f4ea; color:var(--green); }
+    .flash.err { background:#fce8e6; color:var(--red); }
+    .lit { color:var(--green); font-weight:600; }
+    .off { color:#666; }
+    .neg { color:var(--red); font-weight:600; }
+    .reason { color:#8a4b1d; font-size:13px; }
+    .muted { color:#777; font-size:13px; }
+    .pill { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; }
+    .pill.on { background:#e6f4ea; color:var(--green); }
+    .pill.off { background:#eee; color:#555; }
+    details { margin-top:8px; border:1px solid #eee; border-radius:6px; padding:8px 12px; }
+    summary { cursor:pointer; font-weight:600; }
+    code { background:#f0f0f0; padding:1px 5px; border-radius:4px; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>纸本展品展灯管理</h1>
+  <span>演练时钟：<code>{{ now }}</code> 分钟</span>
+  <form method="post" action="{{ url_for('main.advance') }}">
+    <input type="number" name="minutes" min="1" placeholder="快进分钟数" required>
+    <button type="submit">快进时钟</button>
+  </form>
+</header>
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, msg in messages %}
+      <div class="flash {{ category }}">{{ msg }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <section>
+    <h2>展柜与灯况</h2>
+    <table>
+      <thead><tr><th>ID</th><th>展柜</th><th>在柜展品</th><th>灯况</th><th>操作</th></tr></thead>
+      <tbody>
+      {% for c in cases %}
+        <tr>
+          <td>{{ c.id }}</td>
+          <td>{{ c.name }}</td>
+          <td>{{ c.exhibit_count }} 件</td>
+          <td>
+            {% if c.session_id %}
+              <span class="pill on">亮灯中</span>
+              <span class="lit">{{ c.lux }} lx</span>
+              <span class="muted">自 {{ c.start_min }} 分钟起</span>
+              {% if c.auto_end_min %}
+                <div class="reason">计划熄灯时刻：{{ c.auto_end_min }} 分钟（再亮将超限）</div>
+              {% else %}
+                <div class="muted">空柜，无自动熄灯时刻</div>
+              {% endif %}
+            {% else %}
+              <span class="pill off">已关闭</span>
+              {% set last = sessions | selectattr('case_id','equalto',c.id) | selectattr('settled') | first %}
+              {% if last and last.end_reason %}
+                <div class="reason">熄灯原因：{{ last.end_reason }}（{{ last.start_min }}–{{ last.end_min }}）</div>
+              {% endif %}
+            {% endif %}
+          </td>
+          <td>
+            {% if c.session_id %}
+              <form method="post" action="{{ url_for('main.turn_off', case_id=c.id) }}">
+                <button class="warn" type="submit">手动关灯</button>
+              </form>
+            {% else %}
+              <form method="post" action="{{ url_for('main.turn_on', case_id=c.id) }}">
+                <input type="number" name="lux" min="1" placeholder="照度 lx" required style="width:90px">
+                <button type="submit">开灯</button>
+              </form>
+            {% endif %}
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="5" class="muted">还没有展柜，先在下方登记。</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <form method="post" action="{{ url_for('main.create_case') }}" style="margin-top:12px">
+      <input type="text" name="name" placeholder="新展柜名称" required>
+      <button type="submit">新增展柜</button>
+    </form>
+  </section>
+
+  <section>
+    <h2>展品余量（累计曝光上限：勒克斯·分钟）</h2>
+    <table>
+      <thead><tr><th>ID</th><th>展品</th><th>现柜</th><th>上限</th><th>已受光</th><th>余量</th><th>移柜</th></tr></thead>
+      <tbody>
+      {% for e in exhibits %}
+        {% set remaining = e.limit_lux_min - e.used %}
+        <tr>
+          <td>{{ e.id }}</td>
+          <td>{{ e.name }}</td>
+          <td>{{ e.case_name or '（柜外）' }}</td>
+          <td>{{ e.limit_lux_min }}</td>
+          <td>{{ e.used }}</td>
+          <td class="{{ 'neg' if remaining < 0 else '' }}">{{ remaining }}</td>
+          <td>
+            <form method="post" action="{{ url_for('main.move', exhibit_id=e.id) }}">
+              <select name="case_id">
+                <option value="">移出展柜</option>
+                {% for c in cases %}
+                  <option value="{{ c.id }}" {{ 'selected' if e.case_id == c.id }}>{{ c.name }}</option>
+                {% endfor %}
+              </select>
+              <button type="submit">移入/移出</button>
+            </form>
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="7" class="muted">还没有展品。</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <form method="post" action="{{ url_for('main.create_exhibit') }}" style="margin-top:12px">
+      <input type="text" name="name" placeholder="展品名称" required>
+      <input type="number" name="limit_lux_min" min="1" placeholder="曝光上限 lx·min" required style="width:130px">
+      <select name="case_id">
+        <option value="">暂不入柜</option>
+        {% for c in cases %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
+      </select>
+      <button type="submit">登记展品</button>
+    </form>
+  </section>
+
+  <section>
+    <h2>亮灯记录与照度账（最近 20 条）</h2>
+    <table>
+      <thead><tr><th>ID</th><th>展柜</th><th>照度</th><th>区间(分钟)</th><th>状态/熄灯原因</th><th></th></tr></thead>
+      <tbody>
+      {% for s in sessions %}
+        <tr>
+          <td>{{ s.id }}</td>
+          <td>{{ s.case_name }}</td>
+          <td>{{ s.lux }} lx</td>
+          <td>
+            {% if s.settled == 0 %}
+              {{ s.start_min }} 起（进行中）
+            {% else %}
+              {{ s.start_min }} – {{ s.end_min }}（{{ s.end_min - s.start_min }} 分钟）
+            {% endif %}
+          </td>
+          <td>
+            {% if s.settled == 0 %}
+              <span class="lit">亮灯中</span>
+            {% else %}
+              <span class="reason">{{ s.end_reason or '已结束' }}</span>
+            {% endif %}
+          </td>
+          <td><a href="{{ url_for('main.index', session=s.id) }}">账目/更正</a></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="6" class="muted">还没有亮灯记录。</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+
+    {% if detail and detail.session %}
+      {% set d = detail.session %}
+      <details open>
+        <summary>记录 #{{ d.id }} 的照度账（{{ d.case_name }}，区间 {{ d.start_min }}–{{ d.end_min if d.settled else '进行中' }}）</summary>
+        <table style="margin-top:8px">
+          <thead><tr><th>账目</th><th>展品</th><th>在柜分钟</th><th>记账照度</th><th>本次用量(lx·min)</th></tr></thead>
+          <tbody>
+          {% for u in detail.usages %}
+            <tr>
+              <td>{{ u.kind }}{% if u.correction_id %} #{{ u.correction_id }}{% endif %}</td>
+              <td>{{ u.exhibit_name }}</td>
+              <td>{{ u.present_minutes }}</td>
+              <td>{{ u.lux }} lx</td>
+              <td class="{{ 'neg' if u.delta_lux_min < 0 else '' }}">{{ u.delta_lux_min }}</td>
+            </tr>
+          {% else %}
+            <tr><td colspan="5" class="muted">该段暂无记账（空柜或立即熄灯）。</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        {% if detail.corrections %}
+          <p class="muted">更正历史：
+            {% for cr in detail.corrections %}
+              #{{ cr.id }}: {{ cr.old_lux }} → {{ cr.new_lux }} lx（第 {{ cr.at_min }} 分钟）；
+            {% endfor %}
+          </p>
+        {% endif %}
+        {% if d.settled %}
+          <form method="post" action="{{ url_for('main.correct', session_id=d.id) }}" style="margin-top:8px">
+            <input type="number" name="new_lux" min="1" placeholder="更正后照度 lx" required style="width:120px">
+            <button type="submit">更正照度（保留原区间，补差）</button>
+          </form>
+          <p class="muted">原亮灯区间与原始账目保留，按原在柜时间 ×（新照度−原照度）补记，并自动重算受光展品现柜的熄灯时刻。</p>
+        {% else %}
+          <p class="muted">亮灯中的记录需先熄灯才能更正。</p>
+        {% endif %}
+      </details>
+    {% endif %}
+  </section>
+</main>
+</body>
+</html>
